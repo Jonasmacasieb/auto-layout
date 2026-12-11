@@ -1,0 +1,14 @@
+# SHEZART runtime dependencies
+# Requires Python 3.10+ on Windows.
+
+# Image loading, rendering, thumbnails, and PNG export
+Pillow>=10.0.0
+
+# On-device OCR used by the draft auto-layout extractor
+rapidocr-onnxruntime>=1.4.4
+
+# Image segmentation used by online and offline auto-layout
+opencv-python-headless>=4.8.0.0
+
+# Photoshop COM automation (Windows only)
+pywin32>=306; sys_platform == "win32"
