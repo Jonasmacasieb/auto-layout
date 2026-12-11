@@ -1,7 +1,9 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from shezart.ui.main_window import Window
+from shezart.models.project import Asset, Project
 
 
 class FakeRoot:
@@ -56,7 +58,6 @@ class TestAiFallback(unittest.TestCase):
         finish_layout.assert_called_once_with(
             result,
             "Offline fallback",
-            auto_export_psd=True,
             status_note="Gemini failed (rate limit); local fallback was used.",
             show_completion=False,
         )
@@ -106,6 +107,30 @@ class TestAiFallback(unittest.TestCase):
         showerror.assert_called_once()
         self.assertIn("API unavailable", showerror.call_args.args[1])
         self.assertIn("could not detect panels", showerror.call_args.args[1])
+
+    def test_finish_layout_keeps_reference_and_does_not_open_photoshop(self):
+        project = Project(reference_image="reference.png")
+        window = Window.__new__(Window)
+        window.root = FakeRoot()
+        window.project = project
+        window.status = Mock()
+        window.set_panel = Mock()
+        window.refresh = Mock()
+        result = SimpleNamespace(
+            assets=[Asset(name="Front pattern", panel="FRONT")],
+            output_dir="output",
+            warnings=[],
+        )
+
+        with (
+            patch("shezart.ui.main_window.export_to_photoshop") as export_psd,
+            patch("shezart.ui.main_window.messagebox.showinfo"),
+        ):
+            window._finish_auto_layout(result, "Offline")
+
+        self.assertEqual(project.reference_image, "reference.png")
+        export_psd.assert_not_called()
+        window.set_panel.assert_called_once_with("FRONT")
 
 
 if __name__ == "__main__":

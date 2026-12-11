@@ -38,22 +38,45 @@ def _detect_panels(image_array):
     column_threshold = max(3, int(height * 0.005))
     column_runs = _find_runs(column_counts, column_threshold, max_gap=max(2, int(width * 0.01)))
     column_runs = [(left, right) for left, right in column_runs if right - left >= width * 0.18]
-    if len(column_runs) != 2:
-        raise ValueError(
-            "Could not confidently find two side-by-side jersey panels. "
-            "Use a flat image with a clear blank gap between FRONT and BACK."
-        )
+    if len(column_runs) == 2:
+        panels = []
+        for left, right in column_runs:
+            row_counts = foreground[:, left:right].sum(axis=1)
+            row_threshold = max(3, int((right - left) * 0.005))
+            row_runs = _find_runs(row_counts, row_threshold, max_gap=2)
+            if not row_runs:
+                raise ValueError("A jersey panel did not contain enough visible artwork.")
+            top, bottom = row_runs[0][0], row_runs[-1][1]
+            panels.append(
+                (
+                    max(0, left - 1),
+                    max(0, top - 1),
+                    min(width, right + 1),
+                    min(height, bottom + 1),
+                )
+            )
+        return panels
 
-    panels = []
-    for left, right in column_runs:
-        row_counts = foreground[:, left:right].sum(axis=1)
-        row_threshold = max(3, int((right - left) * 0.005))
-        row_runs = _find_runs(row_counts, row_threshold, max_gap=2)
-        if not row_runs:
-            raise ValueError("A jersey panel did not contain enough visible artwork.")
-        top, bottom = row_runs[0][0], row_runs[-1][1]
-        panels.append((max(0, left - 1), max(0, top - 1), min(width, right + 1), min(height, bottom + 1)))
-    return panels
+    foreground_y, foreground_x = np.where(foreground)
+    if foreground_y.size:
+        left = int(foreground_x.min())
+        top = int(foreground_y.min())
+        right = int(foreground_x.max()) + 1
+        bottom = int(foreground_y.max()) + 1
+        touches_edges = (
+            (left <= 1)
+            + (top <= 1)
+            + (right >= width - 1)
+            + (bottom >= height - 1)
+        )
+        foreground_area = foreground.sum()
+        if touches_edges >= 2 and foreground_area >= width * height * 0.35:
+            return [(0, 0, width, height)]
+
+    raise ValueError(
+        "Could not confidently find two side-by-side jersey panels or one full-panel artwork. "
+        "Use a flat image with a clear blank gap between FRONT and BACK, or a full-frame panel."
+    )
 
 
 def _run_ocr(image_array):
@@ -155,13 +178,28 @@ def _extract_centered_mark(panel_array, text_polygons, cv2, np):
     return Image.fromarray(rgba, "RGBA"), (x0, y0, x1, y1), full_mask
 
 
+def _inpaint_mask(image_array, mask, cv2, np, dilation_size=7):
+    repair_mask = cv2.dilate(
+        mask,
+        np.ones((dilation_size, dilation_size), dtype=np.uint8),
+        iterations=1,
+    )
+    if not np.any(repair_mask):
+        return image_array
+    return cv2.inpaint(image_array, repair_mask, 5, cv2.INPAINT_TELEA)
+
+
 def _replace_with_local_background(image_array, mask, cv2, np):
     expanded = cv2.dilate(mask, np.ones((15, 15), dtype=np.uint8), iterations=1)
     ring = (expanded > 0) & (mask == 0)
     if not np.any(ring):
         return image_array
     ring_pixels = image_array[ring]
-    neutral = (ring_pixels.min(axis=1) > 235) & (ring_pixels.max(axis=1) - ring_pixels.min(axis=1) < 18)
+    neutral = (
+        ring_pixels.min(axis=1) > 235
+    ) & (
+        ring_pixels.max(axis=1) - ring_pixels.min(axis=1) < 18
+    )
     if np.any(neutral):
         ring_pixels = ring_pixels[neutral]
     background = np.median(ring_pixels, axis=0).astype(np.uint8)
@@ -171,18 +209,19 @@ def _replace_with_local_background(image_array, mask, cv2, np):
 
 def _extract_color_regions(panel_array, excluded_mask, cv2, np, max_regions=24):
     height, width = panel_array.shape[:2]
-    pixels = panel_array.reshape((-1, 3)).astype(np.float32)
+    lab = cv2.cvtColor(panel_array, cv2.COLOR_RGB2LAB)
+    pixels = lab.reshape((-1, 3)).astype(np.float32)
     border = np.concatenate((
-        panel_array[0, :],
-        panel_array[-1, :],
-        panel_array[:, 0],
-        panel_array[:, -1],
+        lab[0, :],
+        lab[-1, :],
+        lab[:, 0],
+        lab[:, -1],
     ))
     border_color = np.median(border, axis=0)
-    cluster_count = min(8, max(2, len(pixels) // 1000))
+    cluster_count = min(10, max(3, int(np.sqrt(len(pixels) / 10000))))
     criteria = (
         cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER,
-        20,
+        30,
         0.5,
     )
     _, labels, centers = cv2.kmeans(
@@ -196,7 +235,8 @@ def _extract_color_regions(panel_array, excluded_mask, cv2, np, max_regions=24):
     quantized = labels.reshape(height, width)
     regions = []
     panel_area = height * width
-    minimum_area = max(20, int(panel_area * 0.0005))
+    minimum_pattern_area = max(20, int(panel_area * 0.0003))
+    minimum_graphic_area = max(80, int(panel_area * 0.001))
     maximum_area = int(panel_area * 0.55)
 
     for cluster_index in range(cluster_count):
@@ -207,26 +247,69 @@ def _extract_color_regions(panel_array, excluded_mask, cv2, np, max_regions=24):
         cluster_mask = cv2.morphologyEx(
             cluster_mask,
             cv2.MORPH_CLOSE,
-            np.ones((3, 3), dtype=np.uint8),
+            np.ones((5, 5), dtype=np.uint8),
         )
         component_count, component_labels, stats, _ = cv2.connectedComponentsWithStats(
             cluster_mask
         )
-        for component_index in range(1, component_count):
-            x, y, component_width, component_height, area = stats[component_index]
-            if area < minimum_area or area > maximum_area:
+        components = [
+            (index, stats[index])
+            for index in range(1, component_count)
+            if minimum_pattern_area <= stats[index][4] <= maximum_area
+        ]
+        if len(components) >= 4:
+            small_components = [
+                item for item in components
+                if item[1][4] < panel_area * 0.08
+                and item[1][2] <= width * 0.20
+                and item[1][3] <= height * 0.20
+                and max(item[1][2], item[1][3]) / max(1, min(item[1][2], item[1][3])) <= 3
+                and item[1][4] / max(1, item[1][2] * item[1][3]) >= 0.12
+            ]
+            pattern_area = sum(item[1][4] for item in small_components)
+            if len(small_components) >= 4 and minimum_pattern_area <= pattern_area <= panel_area * 0.45:
+                pattern_mask = np.zeros((height, width), dtype=np.uint8)
+                for component_index, _ in small_components:
+                    pattern_mask[component_labels == component_index] = 255
+                rgb_color = np.median(
+                    panel_array[pattern_mask > 0],
+                    axis=0,
+                )
+                regions.append(
+                    (
+                        pattern_area,
+                        pattern_mask,
+                        tuple(int(value) for value in rgb_color),
+                        "pattern",
+                    )
+                )
+                continue
+
+        for component_index, (_, _, _, _, area) in components:
+            if area < minimum_graphic_area or area > maximum_area:
                 continue
             mask = np.zeros((height, width), dtype=np.uint8)
             mask[component_labels == component_index] = 255
-            regions.append((area, mask, tuple(int(value) for value in centers[cluster_index])))
+            rgb_color = np.median(panel_array[mask > 0], axis=0)
+            component_width, component_height = stats[component_index][2:4]
+            aspect_ratio = component_width / max(1, component_height)
+            region_kind = "stripe" if aspect_ratio >= 3 or aspect_ratio <= 1 / 3 else "graphic"
+            regions.append(
+                (
+                    area,
+                    mask,
+                    tuple(int(value) for value in rgb_color),
+                    region_kind,
+                )
+            )
 
     regions.sort(key=lambda item: item[0], reverse=True)
     selected = []
     occupied = np.zeros((height, width), dtype=np.uint8)
-    for area, mask, color in regions:
+    for area, mask, color, region_kind in regions:
         if cv2.countNonZero(cv2.bitwise_and(mask, occupied)):
             continue
-        selected.append((mask, color))
+        selected.append((mask, color, region_kind))
         occupied = cv2.bitwise_or(occupied, mask)
         if len(selected) >= max_regions:
             break
@@ -237,12 +320,17 @@ def _region_layer(panel_array, mask, cv2, np):
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return None
-    contour = max(contours, key=cv2.contourArea)
-    x0, y0, width, height = cv2.boundingRect(contour)
+    all_points = np.concatenate(contours)
+    x0, y0, width, height = cv2.boundingRect(all_points)
     crop = panel_array[y0:y0 + height, x0:x0 + width].copy()
     alpha = mask[y0:y0 + height, x0:x0 + width]
-    perimeter = cv2.arcLength(contour, True)
-    points = cv2.approxPolyDP(contour, max(0.25, perimeter * 0.002), True)
+    crop[alpha == 0] = 0
+    if len(contours) == 1:
+        contour = contours[0]
+        perimeter = cv2.arcLength(contour, True)
+        points = cv2.approxPolyDP(contour, max(0.35, perimeter * 0.0025), True)
+    else:
+        points = cv2.convexHull(all_points)
     vector_points = [[int(point[0][0]), int(point[0][1])] for point in points]
     return Image.fromarray(np.dstack((crop, alpha)), "RGBA"), (x0, y0, width, height), vector_points
 
@@ -292,7 +380,8 @@ def auto_layout_flat_artwork(
     panel_assets = {}
     warnings = [
         "Offline extraction separates OCR text, simple logo marks, and distinct "
-        "connected color regions. Remaining artwork stays in the panel layer."
+        "connected color regions and repeated pattern groups. Remaining artwork "
+        "stays in the panel layer."
     ]
     if source_image.width < canvas_width or source_image.height < canvas_height:
         warnings.append(
@@ -344,17 +433,16 @@ def auto_layout_flat_artwork(
             erase_regions.append(mark_mask)
             mark_outline = _trace_mask(mark_mask, cv2)
 
-        cleaned_array = panel_array.copy()
-        if erase_regions:
-            for erase_mask in erase_regions:
-                cleaned_array = _replace_with_local_background(cleaned_array, erase_mask, cv2, np)
-            panel_image = Image.fromarray(cleaned_array)
-
         color_regions = []
         if content_mode != "background_only":
             excluded_mask = np.zeros((panel_height, panel_width), dtype=np.uint8)
             for erase_mask in erase_regions:
                 excluded_mask = cv2.bitwise_or(excluded_mask, erase_mask)
+            excluded_mask = cv2.dilate(
+                excluded_mask,
+                np.ones((11, 11), dtype=np.uint8),
+                iterations=1,
+            )
             color_regions = _extract_color_regions(
                 panel_array,
                 excluded_mask,
@@ -362,13 +450,25 @@ def auto_layout_flat_artwork(
                 np,
             )
         region_data = []
-        for region_index, (region_mask, color) in enumerate(color_regions, start=1):
+        for region_index, (region_mask, color, region_kind) in enumerate(color_regions, start=1):
             layer_info = _region_layer(panel_array, region_mask, cv2, np)
             if layer_info is None:
                 continue
             layer, box, vector_points = layer_info
-            region_data.append((region_index, layer, box, vector_points, region_mask, color))
-            cleaned_array = _replace_with_local_background(cleaned_array, region_mask, cv2, np)
+            region_data.append(
+                (region_index, layer, box, vector_points, region_mask, color, region_kind)
+            )
+
+        cleaned_array = panel_array.copy()
+        for erase_mask in erase_regions:
+            cleaned_array = _replace_with_local_background(
+                cleaned_array,
+                erase_mask,
+                cv2,
+                np,
+            )
+        for _, _, _, _, region_mask, _, _ in region_data:
+            cleaned_array = _inpaint_mask(cleaned_array, region_mask, cv2, np)
         panel_image = Image.fromarray(cleaned_array)
 
         panel_file = output_dir / (panel_name.lower() + "_artwork.png")
@@ -432,15 +532,16 @@ def auto_layout_flat_artwork(
                 ],
             ))
 
-        for region_index, layer, box, vector_points, _, color in region_data:
+        for region_index, layer, box, vector_points, _, color, region_kind in region_data:
             x0, y0, width, height = box
             region_file = output_dir / (
                 panel_name.lower() + "_color_region_" + str(region_index) + ".png"
             )
             layer.save(region_file)
             assets.append(Asset(
-                name="%s - color region %02d - RGB %d,%d,%d" % (
+                name="%s - %s region %02d - RGB %d,%d,%d" % (
                     panel_name,
+                    region_kind,
                     region_index,
                     color[0],
                     color[1],
@@ -490,7 +591,8 @@ def auto_layout_flat_artwork(
             )
 
     assets.insert(0, panel_assets["FRONT"])
-    assets.append(panel_assets["BACK"])
+    if "BACK" in panel_assets:
+        assets.append(panel_assets["BACK"])
 
     if not any("text -" in asset.name for asset in assets):
         warnings.append("No text was separated. The original panel artwork is preserved as raster layers.")

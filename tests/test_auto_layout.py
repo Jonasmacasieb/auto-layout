@@ -160,6 +160,60 @@ class TestAutoLayout(unittest.TestCase):
                 if asset.object_type in ("text", "graphic")
             ))
 
+    def test_full_trace_groups_repeated_pattern_components(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "single_panel.png"
+            image = Image.new("RGB", (400, 300), "#176b55")
+            draw = ImageDraw.Draw(image)
+            for row in range(4):
+                for column in range(7):
+                    x0 = 35 + column * 50
+                    y0 = 45 + row * 55
+                    draw.ellipse((x0, y0, x0 + 18, y0 + 18), fill="#ffcc00")
+            image.save(source)
+
+            with patch("shezart.services.auto_layout_service._run_ocr", return_value=[]):
+                result = auto_layout_flat_artwork(
+                    source,
+                    Path(temp_dir) / "out",
+                    300,
+                    300,
+                    content_mode="full_trace",
+                )
+
+            self.assertEqual([asset.object_type for asset in result.assets], ["panel", "graphic"])
+            pattern_asset = result.assets[1]
+            self.assertIn("pattern region", pattern_asset.name)
+            self.assertGreaterEqual(len(pattern_asset.vector_points), 3)
+
+    def test_full_trace_does_not_group_long_stripes_as_pattern(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "stripes.png"
+            image = Image.new("RGB", (400, 300), "#176b55")
+            draw = ImageDraw.Draw(image)
+            for index in range(5):
+                draw.rectangle(
+                    (20 + index * 60, 30, 55 + index * 60, 230),
+                    fill="#ffcc00",
+                )
+            image.save(source)
+
+            with patch("shezart.services.auto_layout_service._run_ocr", return_value=[]):
+                result = auto_layout_flat_artwork(
+                    source,
+                    Path(temp_dir) / "out",
+                    300,
+                    300,
+                    content_mode="full_trace",
+                )
+
+            self.assertFalse(
+                any("pattern region" in asset.name for asset in result.assets)
+            )
+            self.assertTrue(
+                any("stripe region" in asset.name for asset in result.assets)
+            )
+
     def test_rejects_artwork_without_two_panels(self):
         image = np.full((100, 120, 3), 255, dtype=np.uint8)
         image[10:90, 10:110] = (23, 107, 85)

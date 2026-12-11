@@ -37,8 +37,6 @@ class Window:
   self.layer_content_mode=tk.StringVar(value="full_trace")
   for label,value in [
    ("Full layer trace (all objects/patterns)","full_trace"),
-   ("Logos/design only (no text/numbers)","graphics_only"),
-   ("Background only (no text/numbers/logos)","background_only"),
   ]:
    ttk.Radiobutton(
     content_box,
@@ -80,7 +78,7 @@ class Window:
   self.status=tk.Label(self.root,text="Ready • offline OCR auto-layout draft available",bg="#0b1420",fg=MUTED,anchor="w",padx=12);self.status.pack(fill="x")
  def current(self):return next((a for a in self.project.assets if a.id==self.selected),None)
  def workflow(self,i):
-  msg=["Start with NEW PROJECT and enter canvas width, height and DPI. Import a flat reference image before using AUTO LAYOUT REFERENCE.","Choose fully local image analysis to create a Photoshop PSD automatically, or opt in to Gemini online analysis. Online mode sends the reference image to Google Gemini; generated polygon layers need careful review.","Review and adjust the generated layer assets.","Switch panels or change an asset's target panel in Placement.","Offline layout creates its PSD automatically. Use CREATE LAYERED PSD IN PHOTOSHOP to export again or create a PSD from an online result."]
+  msg=["Start with NEW PROJECT and enter canvas width, height and DPI. Import a flat reference image before using AUTO LAYOUT REFERENCE.","Choose fully local image analysis or opt in to Gemini online analysis. Online mode sends the reference image to Google Gemini; generated polygon layers need careful review.","Review and adjust the generated layer assets.","Switch panels or change an asset's target panel in Placement.","Use CREATE LAYERED PSD IN PHOTOSHOP to create one editable layer per traced asset."]
   messagebox.showinfo("Workflow",msg[i])
  def set_panel(self,p):
   self.panel=p
@@ -115,7 +113,7 @@ class Window:
    "Auto-layout mode",
    "Send this reference image to Google Gemini for online component detection?\n\n"
    "Yes: Gemini online (image is uploaded; API key and usage charges may apply)\n"
-   "No: Offline local image analysis, then automatic Photoshop PSD export (no upload)\n"
+   "No: Offline local image analysis (no upload)\n"
    "Cancel: stop",
    parent=self.root,
    default=messagebox.NO
@@ -169,7 +167,7 @@ class Window:
    )
   except (OSError,ValueError,RuntimeError) as e:
    messagebox.showerror("Auto-layout failed",str(e));return
-  self._finish_auto_layout(result,"Offline",auto_export_psd=True)
+  self._finish_auto_layout(result,"Offline")
  def _run_ai_auto_layout(self,reference_image,output_root,api_key,content_mode,canvas_width,canvas_height,project):
   try:
    result=auto_layout_with_gemini(
@@ -232,7 +230,6 @@ class Window:
    self._finish_auto_layout(
     result,
     "Offline fallback",
-    auto_export_psd=True,
     status_note="Gemini failed ("+error_summary+"); local fallback was used.",
     show_completion=False
    )
@@ -242,13 +239,12 @@ class Window:
   self,
   result,
   mode,
-  auto_export_psd=False,
   status_note=None,
   show_completion=True
  ):
-  source_stem=Path(self.project.reference_image).stem if self.project.reference_image else "shezart"
+  reference_image=self.project.reference_image
   self.project.assets.extend(result.assets)
-  self.project.reference_image=""
+  self.project.reference_image=reference_image
   self.selected=result.assets[0].id if result.assets else None
   trace_count=sum(1 for asset in result.assets if len(asset.vector_points)>=3)
   self.set_panel("FRONT")
@@ -257,37 +253,13 @@ class Window:
    "Created %d raster layers and %d vector paths in %s."%(len(result.assets),trace_count,result.output_dir),
    "Check each FRONT/BACK layer for segmentation and cleanup errors."
   ]
-  if auto_export_psd:
-   psd_output=result.output_dir/(source_stem+"_layout.psd")
-   suffix=2
-   while psd_output.exists():
-    psd_output=result.output_dir/(source_stem+"_layout_"+str(suffix)+".psd")
-    suffix+=1
-   try:
-    export_to_photoshop(self.project,str(psd_output))
-   except Exception as error:
-    self.status.configure(text=(status_note+" " if status_note else "")+"Offline layout created; Photoshop PSD export failed.")
-    details.extend([
-     "Automatic Photoshop export failed: "+str(error),
-     "Your generated layers remain in the project; use CREATE LAYERED PSD IN PHOTOSHOP to retry."
-    ])
-    if result.warnings:details.extend(result.warnings)
-    messagebox.showwarning(
-     "Offline layout ready; PSD export failed",
-     "\n\n".join(details),
-     parent=self.root
-    )
-    return
-   self.status.configure(text=(status_note+" " if status_note else "")+"Offline layout and Photoshop PSD created: "+str(psd_output))
-   details.insert(1,"Layered PSD saved to "+str(psd_output)+".")
-   details.append("The PSD contains editable panel groups and detected text/logo layers; other panel artwork remains merged.")
-  else:
-   self.status.configure(text=(status_note+" " if status_note else "")+mode+" auto-layout draft created: "+str(len(result.assets))+" raster layers and "+str(trace_count)+" vector paths")
-   details.append("Use CREATE LAYERED PSD IN PHOTOSHOP to export the project.")
+  self.status.configure(text=(status_note+" " if status_note else "")+mode+" auto-layout draft created: "+str(len(result.assets))+" raster layers and "+str(trace_count)+" vector paths")
+  details.append("The reference remains visible on FRONT, BACK and SLEEVES.")
+  details.append("Use CREATE LAYERED PSD IN PHOTOSHOP to create one Photoshop layer per traced asset.")
   if trace_count:
    details.append("Open the Paths panel in Photoshop to review or edit the vector traces.")
   if result.warnings:details.extend(result.warnings)
-  title="Offline layout and Photoshop export complete" if auto_export_psd else mode+" auto-layout draft complete"
+  title=mode+" auto-layout draft complete"
   if show_completion:
    messagebox.showinfo(title,"\n\n".join(details),parent=self.root)
  def clear_reference(self):
